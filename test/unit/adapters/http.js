@@ -1952,6 +1952,70 @@ describe('supports http with nodejs', function () {
         });
       }).catch(done);
     });
+
+    describe('maxContentLength', function () {
+      it('should reject a base64 data URL whose decoded size exceeds maxContentLength', async function () {
+        const dataURI = 'data:application/octet-stream;base64,' + Buffer.alloc(1024, 'A').toString('base64');
+
+        await assert.rejects(axios.get(dataURI, {maxContentLength: 100}), function (err) {
+          assert.ok(err instanceof AxiosError);
+          assert.strictEqual(err.code, AxiosError.ERR_BAD_RESPONSE);
+          assert.strictEqual(err.message, 'maxContentLength size of 100 exceeded');
+          return true;
+        });
+      });
+
+      it('should reject a non-base64 data URL whose decoded size exceeds maxContentLength', async function () {
+        const dataURI = 'data:text/plain,' + 'A'.repeat(1024);
+
+        await assert.rejects(axios.get(dataURI, {maxContentLength: 100, responseType: 'text'}), function (err) {
+          assert.ok(err instanceof AxiosError);
+          assert.strictEqual(err.code, AxiosError.ERR_BAD_RESPONSE);
+          assert.strictEqual(err.message, 'maxContentLength size of 100 exceeded');
+          return true;
+        });
+      });
+
+      it('should reject an oversized data URL for every response type', async function () {
+        const dataURI = 'data:application/octet-stream;base64,' + Buffer.alloc(1024, 'A').toString('base64');
+        const responseTypes = ['arraybuffer', 'text', 'stream', 'json'];
+
+        for (const responseType of responseTypes) {
+          await assert.rejects(axios.get(dataURI, {maxContentLength: 1023, responseType}), function (err) {
+            assert.strictEqual(err.code, AxiosError.ERR_BAD_RESPONSE);
+            return true;
+          });
+        }
+      });
+
+      it('should reject an oversized percent-encoded base64 data URL', async function () {
+        const dataURI = 'data:application/octet-stream;base64,' +
+          Buffer.alloc(1024, 'A').toString('base64').replace(/=/g, '%3D');
+
+        await assert.rejects(axios.get(dataURI, {maxContentLength: 100}), function (err) {
+          assert.strictEqual(err.code, AxiosError.ERR_BAD_RESPONSE);
+          return true;
+        });
+      });
+
+      it('should allow a data URL whose decoded size equals maxContentLength', async function () {
+        const buffer = Buffer.from('Hello');
+        const dataURI = 'data:application/octet-stream;base64,' + buffer.toString('base64');
+
+        const {data} = await axios.get(dataURI, {maxContentLength: buffer.length});
+
+        assert.deepStrictEqual(data, buffer);
+      });
+
+      it('should not limit data URLs when maxContentLength is -1 (default)', async function () {
+        const buffer = Buffer.alloc(1024, 'A');
+        const dataURI = 'data:application/octet-stream;base64,' + buffer.toString('base64');
+
+        const {data} = await axios.get(dataURI, {maxContentLength: -1});
+
+        assert.deepStrictEqual(data, buffer);
+      });
+    });
   });
 
   describe('progress', function () {

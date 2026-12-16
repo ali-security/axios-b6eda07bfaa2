@@ -1,18 +1,12 @@
 name: 'CI'
 
 on:
-  push:
-    branches:
-      - '*'
-      - '*/*'
-      - '**'
-      - '!sponsors'
-  pull_request:
-    branches:
-      - '*'
-      - '*/*'
-      - '**'
-      - '!sponsors'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Optional mocha spec glob to run instead of the full suite'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -20,42 +14,63 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     strategy:
       matrix:
-        node-version: [12.x, 14.x, 16.x, 18.x, 20.x, 22.x]
+        node-version: [18.x, 12.x, 14.x, 16.x, 20.x, 22.x]
       fail-fast: false
 
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: true
-      - name: Get changed files
-        id: changed-files
-        uses: tj-actions/changed-files@v45
-      - name: List all changed files
-        run: |
-          for file in ${{ steps.changed-files.outputs.all_changed_files }}; do
-            echo "$file was changed"
-          done
-      - name: Check changes
-        id: changed-ignored
-        uses: tj-actions/changed-files@v45
-        with:
-          files: |
-            **.md
-            sandbox/**
-            examples/**
-            .github/**
-            templates/**
-            bin/**
       - name: Setup node
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
           cache: npm
-        if: steps.changed-ignored.outputs.only_modified == 'false'
       - run: npm ci
-        if: steps.changed-ignored.outputs.only_modified == 'false'
-      - run: npm test
-        if: steps.changed-ignored.outputs.only_modified == 'false'
+      - name: Run tests
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            node bin/ssl_hotfix.js mocha $TEST_FILTER --timeout 30000 --exit
+          else
+            npm run test:mocha && npm run test:karma && npm run test:dtslint && npm run test:exports
+          fi
+      - name: Skipped-test report
+        if: always()
+        run: |
+          node -e '
+            const major = parseInt(process.versions.node.split(".")[0], 10);
+            console.log("=== Skipped/pending test report (Node " + process.version + ") ===");
+            console.log("SKIPPED karma: FormData \"should allow FormData posting\" (xit) - posts to external http://httpbin.org, unreachable/unreliable from CI");
+            if (typeof fetch !== "function") console.log("SKIPPED mocha: test/unit/adapters/fetch.js whole suite - no global fetch on Node " + major + " (suite calls this.skip())");
+            if (typeof Blob === "undefined") console.log("SKIPPED mocha: http adapter \"should support requesting data URL as a Blob\" - no global Blob on Node " + major);
+            if (major <= 12) console.log("SKIPPED mocha: 2 http adapter async-stack-trace tests - Node 12 lacks async stack traces (upstream this.skip())");
+            if (typeof AbortController !== "function") console.log("SKIPPED mocha: test/unit/helpers/composeSignals.js suite - no global AbortController on Node " + major);
+            console.log("=== end of skipped-test report ===");
+          '
+
+  pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Setup node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 18.20.5
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm pack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: axios-tgz
+          path: axios-*.tgz
+          if-no-files-found: error

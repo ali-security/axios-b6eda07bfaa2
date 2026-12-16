@@ -43,6 +43,9 @@ describe("Prototype Pollution Protection", function () {
   afterEach(function () {
     // Clean up any pollution that might have occurred
     delete Object.prototype.polluted;
+    delete Object.prototype.customNested;
+    delete Object.prototype.set;
+    delete Object.prototype.get;
     delete Object.prototype.transport;
     delete Object.prototype.transformRequest;
     delete Object.prototype.transformResponse;
@@ -1463,6 +1466,186 @@ describe("Prototype Pollution Protection", function () {
       assert.doesNotThrow(function () {
         validator.assertOptions({ transformRequest: [function () {}] }, {}, true);
       });
+    });
+  });
+
+  describe("GHSA-35jp-ww65-95wh proxy settings", function () {
+    const destination = "http://www.example.com/";
+
+    function requestOptions() {
+      return { headers: {}, beforeRedirects: {}, hostname: "www.example.com", port: "", path: "/" };
+    }
+
+    function basic(credentials) {
+      return "Basic " + Buffer.from(credentials, "utf8").toString("base64");
+    }
+
+    it("should not read the proxy host, port or protocol from Object.prototype", function () {
+      Object.prototype.hostname = "attacker.example";
+      Object.prototype.port = 8666;
+      Object.prototype.protocol = "https";
+
+      const options = requestOptions();
+      __setProxy(options, { host: "proxy.internal" }, destination);
+
+      assert.strictEqual(options.hostname, "proxy.internal");
+      assert.strictEqual(options.host, "proxy.internal");
+      assert.strictEqual(options.port, undefined);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(options, "protocol"), false);
+    });
+
+    it("should not add proxy credentials from Object.prototype", function () {
+      Object.prototype.auth = "attacker:secret";
+      Object.prototype.username = "attacker";
+      Object.prototype.password = "secret";
+
+      const options = requestOptions();
+      __setProxy(options, { host: "127.0.0.1", port: 3128 }, destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], undefined);
+      assert.strictEqual(options.hostname, "127.0.0.1");
+      assert.strictEqual(options.port, 3128);
+    });
+
+    it("should not add credentials from Object.prototype to a proxy URL (env proxy)", function () {
+      Object.prototype.auth = "attacker:secret";
+
+      const options = requestOptions();
+      __setProxy(options, new URL("http://127.0.0.1:3128/"), destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], undefined);
+      assert.strictEqual(options.hostname, "127.0.0.1");
+      assert.strictEqual(options.port, "3128");
+      assert.strictEqual(options.protocol, "http:");
+    });
+
+    it("should not complete an own proxy auth object with inherited credentials", function () {
+      Object.prototype.password = "polluted";
+
+      const proxy = { host: "127.0.0.1", port: 3128, auth: { username: "user" } };
+      const options = requestOptions();
+      __setProxy(options, proxy, destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], basic("user:"));
+    });
+
+    it("should reject a proxy auth object whose credentials are only inherited", function () {
+      Object.prototype.username = "attacker";
+      Object.prototype.password = "secret";
+
+      const options = requestOptions();
+      assert.throws(function () {
+        __setProxy(options, { host: "127.0.0.1", port: 3128, auth: {} }, destination);
+      }, function (err) {
+        return err instanceof axios.AxiosError &&
+          err.code === axios.AxiosError.ERR_BAD_OPTION &&
+          err.message === "Invalid proxy authorization";
+      });
+      assert.strictEqual(options.headers["Proxy-Authorization"], undefined);
+    });
+
+    it("should still honor own proxy credentials without mutating the proxy config", function () {
+      const proxy = { host: "127.0.0.1", port: 3128, auth: { username: "user", password: "pass" } };
+      const options = requestOptions();
+      __setProxy(options, proxy, destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], basic("user:pass"));
+      assert.deepStrictEqual(proxy.auth, { username: "user", password: "pass" });
+
+      const redirectOptions = requestOptions();
+      options.beforeRedirects.proxy(Object.assign(redirectOptions, { href: destination }));
+      assert.strictEqual(redirectOptions.headers["Proxy-Authorization"], basic("user:pass"));
+    });
+
+    it("should still honor credentials from a proxy URL", function () {
+      const options = requestOptions();
+      __setProxy(options, new URL("http://user:pass@127.0.0.1:3128/"), destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], basic("user:pass"));
+      assert.strictEqual(options.hostname, "127.0.0.1");
+      assert.strictEqual(options.port, "3128");
+      assert.strictEqual(options.protocol, "http:");
+    });
+
+    it("should still honor a string proxy auth", function () {
+      const options = requestOptions();
+      __setProxy(options, { host: "127.0.0.1", port: 3128, auth: "user:pass", protocol: "http" }, destination);
+
+      assert.strictEqual(options.headers["Proxy-Authorization"], basic("user:pass"));
+      assert.strictEqual(options.protocol, "http:");
+    });
+  });
+
+  // utils.merge previously read `result[targetKey]` directly, which walks the
+  // prototype chain. A polluted Object.prototype.<key> object would surface as
+  // the existing value and be merged into the result.
+  describe('utils.merge prototype-chain read', function () {
+    it('should not pick up polluted Object.prototype.<key> as the existing value', function () {
+      Object.prototype.headers = { evil: 'yes' };
+
+      const result = utils.merge({}, { headers: { 'Content-Type': 'application/json' } });
+
+      assert.strictEqual(result.headers.evil, undefined);
+      assert.strictEqual(result.headers['Content-Type'], 'application/json');
+    });
+
+    it('should not absorb polluted nested objects when the key is absent from inputs', function () {
+      // When the source does not carry `customNested`, the merged result should
+      // not surface it either, even if Object.prototype carries it.
+      Object.prototype.customNested = { evil: 'yes' };
+
+      const result = utils.merge({}, { safe: 'value' });
+
+      assert.strictEqual(result.hasOwnProperty('customNested'), false);
+      assert.strictEqual(result.safe, 'value');
+    });
+  });
+
+  // Object.defineProperty calls a HasProperty check on `get`/`set` of the
+  // descriptor. A polluted Object.prototype.get with a non-function value would
+  // throw TypeError at every defineProperty site that uses a plain literal
+  // descriptor. Each fixed site should be shielded with `__proto__: null`.
+  describe('Object.defineProperty descriptor literals', function () {
+    it('should construct AxiosHeaders accessor methods when Object.prototype.get is polluted', function () {
+      Object.prototype.get = 'attacker';
+
+      // AxiosHeaders.accessor uses Object.defineProperty on the prototype.
+      // Triggering a fresh accessor definition exercises the descriptor literal.
+      AxiosHeaders.accessor('X-Pp-Test');
+
+      const h = new AxiosHeaders();
+      h.setXPpTest('value');
+      assert.strictEqual(h.getXPpTest(), 'value');
+    });
+
+    it('should not throw in mergeConfig when Object.prototype.get is polluted', function () {
+      Object.prototype.get = 'attacker';
+
+      const result = mergeConfig({}, { url: '/x', method: 'get' });
+
+      assert.strictEqual(result.url, '/x');
+      assert.strictEqual(result.method, 'get');
+      assert.strictEqual(typeof result.hasOwnProperty, 'function');
+    });
+
+    it('should not throw in utils.inherits when Object.prototype.get is polluted', function () {
+      Object.prototype.get = 'attacker';
+
+      function Parent() {}
+      function Child() {}
+      utils.inherits(Child, Parent);
+
+      assert.strictEqual(Child.prototype.constructor, Child);
+      assert.strictEqual(Child.super, Parent.prototype);
+    });
+
+    it('should also be shielded against a polluted Object.prototype.set', function () {
+      Object.prototype.set = 'attacker';
+
+      // Same surface as `get` — ToPropertyDescriptor checks both. One spot-check
+      // covers them all since they share the same fix.
+      const result = mergeConfig({}, { url: '/y' });
+      assert.strictEqual(result.url, '/y');
     });
   });
 });

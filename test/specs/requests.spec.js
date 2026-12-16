@@ -17,6 +17,33 @@ describe('requests', function () {
     });
   });
 
+  describe('slash-only baseURL', function () {
+    var URLS = [
+      '\\\\other.example/users',
+      '/\\other.example/users',
+      '\t/other.example/users',
+      '//other.example/users'
+    ];
+
+    function resolveOrigin(url) {
+      var anchor = document.createElement('a');
+      anchor.setAttribute('href', url);
+      anchor.setAttribute('href', anchor.href);
+      return anchor.protocol + '//' + anchor.host;
+    }
+
+    URLS.forEach(function (url) {
+      it('keeps the xhr request for ' + JSON.stringify(url) + ' on the current origin', function (done) {
+        axios.get(url, { baseURL: '/', allowAbsoluteUrls: false });
+
+        getAjaxRequest().then(function (request) {
+          expect(resolveOrigin(request.url)).toBe(resolveOrigin('/'));
+          done();
+        });
+      });
+    });
+  });
+
   it('should treat method value as lowercase string', function (done) {
     axios({
       url: '/foo',

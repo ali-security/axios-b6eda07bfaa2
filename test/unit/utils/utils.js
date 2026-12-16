@@ -2,6 +2,7 @@ import assert from 'assert';
 import utils from '../../../lib/utils.js';
 import FormData from 'form-data';
 import stream from 'stream';
+import vm from 'vm';
 
 describe('utils', function (){
   it('should validate Stream', function () {
@@ -141,15 +142,18 @@ describe('utils', function (){
       }
     });
 
-    it('should treat an object with a genuinely inherited iterator as non-plain', function () {
-      // Iterator inherited from a custom (non-Object.prototype) source: this is a
-      // real iterable, not prototype pollution, so it must not be classified plain.
+    it('should ignore an iterator inherited from a terminal null-prototype boundary', function () {
+      // A terminal application template is indistinguishable from a mutated
+      // foreign Object.prototype, so its inherited members fail closed.
       const proto = Object.create(null);
       proto[Symbol.iterator] = function* () {
         yield ['x', '1'];
       };
 
-      assert.strictEqual(utils.isPlainObject(Object.create(proto)), false);
+      const value = Object.create(proto);
+
+      assert.strictEqual(utils.isPlainObject(value), true);
+      assert.strictEqual(utils.isSafeIterable(value), false);
     });
 
     it('should not read polluted Object.prototype iterator accessors for safe iterable checks', function () {
@@ -187,6 +191,146 @@ describe('utils', function (){
       assert.strictEqual(utils.hasOwnInPrototypeChain(proxy, 'missing'), false);
       assert.strictEqual(utils.getSafeProp(proxy, 'missing'), undefined);
       assert.ok(calls <= 2);
+    });
+
+    it('should stop safe prototype flattening on cyclic Proxy prototypes', function () {
+      let calls = 0;
+      let proxy;
+      proxy = new Proxy({}, {
+        getPrototypeOf() {
+          calls += 1;
+          if (calls > 1) {
+            throw new Error('cycled');
+          }
+          return proxy;
+        }
+      });
+
+      assert.deepStrictEqual(Object.keys(utils.toSafeFlatObject(proxy)), []);
+      assert.strictEqual(calls, 1);
+    });
+
+    it('should preserve null-prototype sources but exclude terminal templates', function () {
+      const root = Object.create(null);
+      root.own = 'preserved';
+
+      assert.strictEqual(utils.getSafeProp(root, 'own'), 'preserved');
+      assert.strictEqual(utils.toSafeFlatObject(root), root);
+
+      const template = Object.create(null);
+      template.inherited = 'excluded';
+
+      const source = Object.create(template);
+      source.own = 'preserved';
+
+      assert.strictEqual(utils.getSafeProp(source, 'own'), 'preserved');
+      assert.strictEqual(utils.getSafeProp(source, 'inherited'), undefined);
+
+      const flattened = utils.toSafeFlatObject(source);
+
+      assert.strictEqual(flattened.own, 'preserved');
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, 'inherited'), false);
+    });
+
+    it('should materialize immutable null-prototype sources', function () {
+      const source = Object.freeze(Object.assign(Object.create(null), { own: 'preserved' }));
+      const flattened = utils.toSafeFlatObject(source);
+
+      assert.notStrictEqual(flattened, source);
+      assert.strictEqual(Object.getPrototypeOf(flattened), null);
+      assert.strictEqual(flattened.own, 'preserved');
+      assert.strictEqual(Object.isFrozen(flattened), false);
+    });
+
+    it('should materialize and filter unsafe keys from null-prototype sources', function () {
+      const source = Object.create(null);
+      source.safe = 'preserved';
+      Object.defineProperty(source, '__proto__', {
+        value: 'excluded',
+        enumerable: true,
+        configurable: true,
+        writable: true
+      });
+      source.constructor = 'excluded';
+      source.prototype = 'excluded';
+
+      const flattened = utils.toSafeFlatObject(source);
+
+      assert.notStrictEqual(flattened, source);
+      assert.strictEqual(flattened.safe, 'preserved');
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, '__proto__'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, 'constructor'), false);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, 'prototype'), false);
+    });
+
+    it('should exclude symbols inherited from terminal null-prototype templates', function () {
+      const behavior = Symbol('behavior');
+      const template = Object.create(null);
+      template[behavior] = () => 'excluded';
+
+      const source = Object.create(template);
+      const flattened = utils.toSafeFlatObject(source);
+
+      assert.strictEqual(utils.getSafeProp(source, behavior), undefined);
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, behavior), false);
+    });
+
+    it('should flatten without members inherited only from Object.prototype', function () {
+      try {
+        Object.defineProperty(Object.prototype, 'polluted', {
+          value: 'yes',
+          configurable: true,
+          writable: true
+        });
+
+        const source = { own: 'value' };
+        const flattened = utils.toSafeFlatObject(source);
+
+        assert.notStrictEqual(flattened, source);
+        assert.strictEqual(Object.getPrototypeOf(flattened), null);
+        assert.strictEqual(flattened.own, 'value');
+        assert.strictEqual('polluted' in flattened, false);
+      } finally {
+        delete Object.prototype.polluted;
+      }
+    });
+
+    it('should ignore members inherited from a foreign realm Object.prototype', function () {
+      const source = vm.runInNewContext(
+        "Object.prototype.polluted = 'yes'; ({ own: 'value' });"
+      );
+
+      assert.strictEqual(utils.hasOwnInPrototypeChain(source, 'polluted'), false);
+      assert.strictEqual(utils.getSafeProp(source, 'polluted'), undefined);
+      assert.strictEqual(utils.getSafeProp(source, 'own'), 'value');
+
+      const flattened = utils.toSafeFlatObject(source);
+
+      assert.strictEqual(flattened.own, 'value');
+      assert.strictEqual('polluted' in flattened, false);
+    });
+
+    it('should keep class and template members below the shared prototype when flattening', function () {
+      class Template {
+        get accessor() {
+          return 'accessor';
+        }
+
+        method() {
+          return 'method';
+        }
+      }
+
+      const instance = new Template();
+      instance.own = 'value';
+
+      const flattened = utils.toSafeFlatObject(instance);
+
+      assert.strictEqual(Object.getPrototypeOf(flattened), null);
+      assert.strictEqual(flattened.own, 'value');
+      assert.strictEqual(flattened.accessor, 'accessor');
+      assert.strictEqual(flattened.method(), 'method');
+      assert.strictEqual(Object.prototype.hasOwnProperty.call(flattened, 'constructor'), false);
     });
 
     it('should read own and template-inherited values but not polluted ones', function () {

@@ -143,4 +143,90 @@ describe('xsrf', function () {
       });
     });
   });
+
+  // GHSA-xx6v-rp6x-q39c: non-boolean truthy withXSRFToken must not short-circuit
+  // the same-origin check and leak the XSRF token cross-origin.
+  describe('GHSA-xx6v-rp6x-q39c non-boolean withXSRFToken', function () {
+    afterEach(function () {
+      delete Object.prototype.withXSRFToken;
+    });
+
+    const leakCases = [
+      ['number 1', 1],
+      ['string "false"', 'false'],
+      ['empty object', {}],
+      ['empty array', []]
+    ];
+
+    leakCases.forEach(function (testCase) {
+      const label = testCase[0];
+      const value = testCase[1];
+
+      it('should not send xsrf header cross-origin when withXSRFToken = ' + label, function (done) {
+        document.cookie = axios.defaults.xsrfCookieName + '=12345';
+
+        axios('http://example.com/', {
+          withXSRFToken: value
+        });
+
+        getAjaxRequest().then(function (request) {
+          expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(undefined);
+          done();
+        });
+      });
+    });
+
+    it('should not send xsrf header cross-origin when a function resolver returns a non-boolean truthy value', function (done) {
+      document.cookie = axios.defaults.xsrfCookieName + '=12345';
+
+      axios('http://example.com/', {
+        withXSRFToken: function () {
+          return 1;
+        }
+      });
+
+      getAjaxRequest().then(function (request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(undefined);
+        done();
+      });
+    });
+
+    it('should not send xsrf header cross-origin when Object.prototype.withXSRFToken is polluted', function (done) {
+      Object.prototype.withXSRFToken = 1;
+      document.cookie = axios.defaults.xsrfCookieName + '=12345';
+
+      axios('http://example.com/');
+
+      getAjaxRequest().then(function (request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(undefined);
+        done();
+      });
+    });
+
+    it('should still send xsrf header cross-origin when withXSRFToken === true (strict)', function (done) {
+      const token = '12345';
+      document.cookie = axios.defaults.xsrfCookieName + '=' + token;
+
+      axios('http://example.com/', {
+        withXSRFToken: true
+      });
+
+      getAjaxRequest().then(function (request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(token);
+        done();
+      });
+    });
+
+    it('should still send xsrf header same-origin when withXSRFToken is undefined', function (done) {
+      const token = '12345';
+      document.cookie = axios.defaults.xsrfCookieName + '=' + token;
+
+      axios('/foo');
+
+      getAjaxRequest().then(function (request) {
+        expect(request.requestHeaders[axios.defaults.xsrfHeaderName]).toEqual(token);
+        done();
+      });
+    });
+  });
 });

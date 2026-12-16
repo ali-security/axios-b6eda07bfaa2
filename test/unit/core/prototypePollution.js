@@ -1997,3 +1997,149 @@ describe("Prototype Pollution Protection", function () {
     });
   });
 });
+
+describe("Prototype pollution gadgets in the fetch adapter (CVE-2026-101908)", function () {
+  const pollutedKeys = [
+    "cache",
+    "redirect",
+    "mode",
+    "body",
+    "method",
+    "headers",
+    "dispatcher",
+  ];
+
+  const isFetchSupported =
+    typeof fetch === "function" && typeof Request === "function" && typeof Response === "function";
+
+  let originalFetch;
+
+  function stopFetchServer(server) {
+    return new Promise(function (resolve) {
+      if (!server) {
+        resolve();
+        return;
+      }
+      // fetch keeps idle keep-alive sockets open; drop them so close() returns.
+      if (typeof server.closeAllConnections === "function") {
+        server.closeAllConnections();
+      }
+      server.close(function () {
+        resolve();
+      });
+    });
+  }
+
+  function serverURL(server, path) {
+    return "http://127.0.0.1:" + server.address().port + (path || "/");
+  }
+
+  function captureFetch(onRequest) {
+    globalThis.fetch = function (input) {
+      onRequest(input);
+      return Promise.resolve(new Response("ok"));
+    };
+  }
+
+  beforeEach(function () {
+    if (!isFetchSupported) {
+      this.skip();
+    }
+    originalFetch = globalThis.fetch;
+  });
+
+  afterEach(function () {
+    pollutedKeys.forEach(function (key) {
+      delete Object.prototype[key];
+    });
+
+    if (originalFetch) {
+      globalThis.fetch = originalFetch;
+      originalFetch = undefined;
+    }
+  });
+
+  it("should ignore Request options inherited only from Object.prototype", async function () {
+    let captured;
+
+    pollute("cache", "no-store");
+    pollute("redirect", "manual");
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    const response = await axios.get("http://127.0.0.1:1/safe-request-options", {
+      adapter: "fetch",
+    });
+
+    assert.strictEqual(response.data, "ok");
+    assert.ok(captured instanceof Request);
+    assert.strictEqual(captured.cache, "default");
+    assert.strictEqual(captured.redirect, "follow");
+  });
+
+  it("should not attach a request body inherited from Object.prototype", async function () {
+    let captured;
+
+    pollute("body", "injected-body");
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    const response = await axios.post("http://127.0.0.1:1/safe-request-body", undefined, {
+      adapter: "fetch",
+    });
+
+    assert.strictEqual(response.data, "ok");
+    assert.ok(captured instanceof Request);
+    assert.strictEqual(captured.body, null);
+  });
+
+  it("should still honor own fetchOptions", async function () {
+    let captured;
+
+    captureFetch(function (input) {
+      captured = input;
+    });
+
+    await axios.get("http://127.0.0.1:1/own-fetch-options", {
+      adapter: "fetch",
+      fetchOptions: { cache: "no-store", redirect: "error" },
+    });
+
+    assert.strictEqual(captured.cache, "no-store");
+    assert.strictEqual(captured.redirect, "error");
+  });
+
+  // The following tests go through the runtime's real fetch implementation.
+  // fetch(request) runs the Request constructor again over its init argument,
+  // so the options resolved on the Request must not be overridden by members
+  // inherited from a polluted Object.prototype on the way to the network.
+  it("should not send headers inherited from Object.prototype over the wire", async function () {
+    pollute("headers", { Authorization: "Bearer POLLUTED" });
+
+    const server = await startServer(function (req, res) {
+      res.end(
+        JSON.stringify({
+          authorization: req.headers.authorization === undefined ? null : req.headers.authorization,
+          good: req.headers["x-good"] === undefined ? null : req.headers["x-good"],
+        })
+      );
+    });
+
+    try {
+      const response = await axios.get(serverURL(server, "/fetch-wire-headers"), {
+        adapter: "fetch",
+        headers: { "X-Good": "yes" },
+        fetchOptions: {},
+        responseType: "text",
+      });
+
+      assert.deepStrictEqual(JSON.parse(response.data), { authorization: null, good: "yes" });
+    } finally {
+      await stopFetchServer(server);
+    }
+  });
+});

@@ -4,11 +4,13 @@ import assert from "assert";
 import utils from "../../../lib/utils.js";
 import mergeConfig from "../../../lib/core/mergeConfig.js";
 import axios from "../../../index.js";
+import settle from "../../../lib/core/settle.js";
 
 describe("Prototype Pollution Protection", function () {
   afterEach(function () {
     // Clean up any pollution that might have occurred
     delete Object.prototype.polluted;
+    delete Object.prototype.validateStatus;
   });
 
   describe("utils.merge", function () {
@@ -316,6 +318,57 @@ describe("Prototype Pollution Protection", function () {
         result.headers.common["Content-Type"],
         "application/json",
       );
+    });
+  });
+
+  // CVE-2026-42041: mergeDirectKeys checked keys with `in`, so a polluted
+  // Object.prototype.validateStatus was merged into every request config.
+  describe("CVE-2026-42041 mergeDirectKeys own-property checks", function () {
+    describe("mergeConfig", function () {
+      it("should not take a polluted validateStatus via mergeDirectKeys", function () {
+        const original = function (status) { return status >= 200 && status < 300; };
+        Object.prototype.validateStatus = function () { return true; };
+
+        const result = mergeConfig({ validateStatus: original }, { url: "/a" });
+
+        assert.strictEqual(result.validateStatus, original);
+        assert.strictEqual(result.validateStatus(500), false);
+      });
+
+      it("should still honour an explicit validateStatus from config2", function () {
+        const original = function (status) { return status >= 200 && status < 300; };
+
+        const result = mergeConfig({ validateStatus: original }, { validateStatus: null });
+
+        assert.strictEqual(result.validateStatus, null);
+      });
+    });
+
+    describe("axios request pipeline", function () {
+      it("should not accept error statuses via polluted Object.prototype.validateStatus", function () {
+        Object.prototype.validateStatus = function () { return true; };
+
+        const instance = axios.create({
+          adapter: function (config) {
+            return new Promise(function (resolve, reject) {
+              settle(resolve, reject, {
+                data: "error",
+                status: 500,
+                statusText: "Internal Server Error",
+                headers: {},
+                config: config,
+                request: {}
+              });
+            });
+          }
+        });
+
+        return instance.get("http://localhost/").then(function () {
+          assert.fail("a 500 response must be rejected");
+        }, function (err) {
+          assert.strictEqual(err.response.status, 500);
+        });
+      });
     });
   });
 });

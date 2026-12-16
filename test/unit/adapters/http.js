@@ -930,6 +930,99 @@ describe('supports http with nodejs', function () {
     });
   });
 
+  it('should enforce maxBodyLength for streamed uploads with maxRedirects: 0 (GHSA-5c9x-8gcm-mpgx)', async function () {
+    let bytesReceived = 0;
+    server = await startHTTPServer(function (req, res) {
+      req.on('data', function (chunk) {
+        bytesReceived += chunk.length;
+      });
+      req.on('end', function () {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({received: bytesReceived}));
+      });
+    });
+
+    const size = 2 * 1024 * 1024;
+    const buf = Buffer.alloc(size, 0x61);
+    const source = stream.Readable.from([buf]);
+
+    await assert.rejects(
+      axios.post(LOCAL_SERVER_URL + '/', source, {
+        maxBodyLength: 1024,
+        maxRedirects: 0,
+        headers: {'Content-Type': 'application/octet-stream'}
+      }),
+      function (error) {
+        assert.strictEqual(error.message, 'Request body larger than maxBodyLength limit');
+        return true;
+      }
+    );
+
+    assert.ok(
+      bytesReceived <= 1024 * 4,
+      'server should not receive full payload; got ' + bytesReceived
+    );
+  });
+
+  it('should enforce maxBodyLength for multi-chunk streamed uploads with maxRedirects: 0', async function () {
+    let bytesReceived = 0;
+    server = await startHTTPServer(function (req, res) {
+      req.on('data', function (chunk) {
+        bytesReceived += chunk.length;
+      });
+      req.on('end', function () {
+        res.end('OK');
+      });
+    });
+
+    const chunks = [];
+    for (let i = 0; i < 64; i++) {
+      chunks.push(Buffer.alloc(256, 0x63));
+    }
+    const source = stream.Readable.from(chunks);
+
+    await assert.rejects(
+      axios.post(LOCAL_SERVER_URL + '/', source, {
+        maxBodyLength: 1024,
+        maxRedirects: 0,
+        headers: {'Content-Type': 'application/octet-stream'}
+      }),
+      function (error) {
+        assert.strictEqual(error.message, 'Request body larger than maxBodyLength limit');
+        return true;
+      }
+    );
+
+    assert.ok(
+      bytesReceived <= 1024,
+      'server should receive at most maxBodyLength bytes; got ' + bytesReceived
+    );
+  });
+
+  it('should allow streamed uploads under maxBodyLength with maxRedirects: 0', async function () {
+    let bytesReceived = 0;
+    server = await startHTTPServer(function (req, res) {
+      req.on('data', function (chunk) {
+        bytesReceived += chunk.length;
+      });
+      req.on('end', function () {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({received: bytesReceived}));
+      });
+    });
+
+    const payload = Buffer.alloc(512, 0x62);
+    const source = stream.Readable.from([payload]);
+
+    const response = await axios.post(LOCAL_SERVER_URL + '/', source, {
+      maxBodyLength: 1024,
+      maxRedirects: 0,
+      headers: {'Content-Type': 'application/octet-stream'}
+    });
+
+    assert.strictEqual(response.data.received, payload.length);
+  });
+
   it('should properly support default max body length (follow-redirects as well)', function (done) {
     // taken from https://github.com/follow-redirects/follow-redirects/blob/22e81fc37132941fb83939d1dc4c2282b5c69521/index.js#L461
     var followRedirectsMaxBodyDefaults = 10 * 1024 *1024;

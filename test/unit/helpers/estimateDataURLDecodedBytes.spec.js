@@ -27,4 +27,24 @@ describe('estimateDataURLDecodedBytes', () => {
     const url = 'data:text/plain;base64,TQ%3D%3D'; // "M"
     assert.strictEqual(estimateDataURLDecodedBytes(url), 1);
   });
+
+  it('should count UTF-8 bytes of a non-base64 body when Buffer is unavailable', () => {
+    const body = 'X'.repeat(64) + 'é€😀\ud800';
+    const url = 'data:text/plain,' + body;
+    const expected = Buffer.byteLength(body, 'utf8');
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'Buffer');
+
+    let actual;
+
+    Object.defineProperty(globalThis, 'Buffer', {value: undefined, configurable: true, writable: true});
+
+    try {
+      actual = estimateDataURLDecodedBytes(url);
+    } finally {
+      Object.defineProperty(globalThis, 'Buffer', descriptor);
+    }
+
+    assert.strictEqual(actual, expected);
+    assert.ok(actual > body.length);
+  });
 });

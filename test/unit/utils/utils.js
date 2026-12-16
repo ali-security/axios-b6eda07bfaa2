@@ -53,6 +53,42 @@ describe('utils', function (){
       }
       assert.equal(utils.isFormData(new FormData()), true);
     });
+
+    describe('prototype pollution (GHSA-6chq-wfr3-2hj9)', () => {
+      const toStringTagSym = Symbol.toStringTag;
+
+      function pollute() {
+        Object.prototype[toStringTagSym] = 'FormData';
+        Object.prototype.append = () => {};
+        Object.prototype.getHeaders = () => ({'x-injected': 'attacker'});
+      }
+
+      function cleanup() {
+        delete Object.prototype.append;
+        delete Object.prototype.getHeaders;
+        delete Object.prototype[toStringTagSym];
+      }
+
+      it('should not detect plain objects as FormData when Object.prototype is polluted', () => {
+        try {
+          pollute();
+          assert.strictEqual(utils.isFormData({}), false);
+          assert.strictEqual(utils.isFormData({userId: 42}), false);
+          assert.strictEqual(utils.isFormData(Object.create(null)), false);
+        } finally {
+          cleanup();
+        }
+      });
+
+      it('should still detect real FormData instances when Object.prototype is polluted', () => {
+        try {
+          pollute();
+          assert.strictEqual(utils.isFormData(new FormData()), true);
+        } finally {
+          cleanup();
+        }
+      });
+    });
   });
 
   describe('toJSON', function (){
